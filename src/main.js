@@ -5,15 +5,21 @@ import { compare, ingest } from './lab.js';
 import { audit } from './report/audit.js';
 import { Archive } from './report/archive.js';
 import { pageOf, summaryOf } from './report/query.js';
+import { compareScopesFromOptions, scopeFromOptions } from './report/scope.js';
 
 const HELP = [
   'Lensline archives and compares local ELF capture evidence.',
   '  ingest --store DIR --capture FILE --catalog FILE --workload NAME',
   '  list --store DIR',
-  '  show --store DIR --session ID',
-  '  read --store DIR --session ID --view calls|mappings|diagnostics [--lane N] [--after SEQ] [--limit N]',
+  '  show --store DIR --session ID [--process PID[:GEN]] [--pid PID] [--generation GEN]',
+  '  read --store DIR --session ID --view calls|mappings|diagnostics|processes',
+  '         [--lane N] [--process PID[:GEN]] [--pid PID] [--generation GEN] [--after SEQ] [--limit N]',
+  '  processes --store DIR --session ID [--process PID[:GEN]] [--pid PID] [--generation GEN] [--after SEQ] [--limit N]',
   '  verify --store DIR --session ID [--expect SHA256] [--capture FILE --catalog FILE]',
   '  compare --store DIR --baseline ID --candidate ID',
+  '         [--baseline-process PID[:GEN]] [--candidate-process PID[:GEN]]',
+  '         [--baseline-pid PID] [--baseline-generation GEN]',
+  '         [--candidate-pid PID] [--candidate-generation GEN]',
 ].join('\n');
 
 const REQUIRED = {
@@ -21,13 +27,27 @@ const REQUIRED = {
   list: ['store'],
   show: ['store', 'session'],
   read: ['store', 'session', 'view'],
+  processes: ['store', 'session'],
+  generations: ['store', 'session'],
   verify: ['store', 'session'],
   compare: ['store', 'baseline', 'candidate'],
 };
 
+const PROCESS_QUERY_OPTIONS = ['process', 'pid', 'generation', 'gen', 'after', 'limit'];
+
 const OPTIONAL = {
-  read: ['lane', 'after', 'limit'],
+  ingest: [],
+  list: [],
+  show: ['process', 'pid', 'generation', 'gen'],
+  read: ['lane', 'after', 'limit', 'process', 'pid', 'generation', 'gen'],
+  processes: PROCESS_QUERY_OPTIONS,
+  generations: PROCESS_QUERY_OPTIONS,
   verify: ['expect', 'capture', 'catalog'],
+  compare: [
+    'baseline-process', 'candidate-process',
+    'baseline-pid', 'baseline-generation', 'baseline-gen',
+    'candidate-pid', 'candidate-generation', 'candidate-gen',
+  ],
 };
 
 function argsFor(command, args) {
@@ -67,18 +87,32 @@ export async function run(args) {
       return ingest(archive, options);
     case 'list':
       return { sessions: await archive.list() };
-    case 'show':
-      return summaryOf(await archive.read(options.session));
-    case 'read':
-      return pageOf(await archive.read(options.session), options.view, {
+    case 'show': {
+      const item = await archive.read(options.session);
+      return summaryOf(item, scopeFromOptions(options));
+    }
+    case 'read': {
+      const item = await archive.read(options.session);
+      return pageOf(item, options.view, {
         lane: optionalInteger(options, 'lane'),
         after: optionalInteger(options, 'after'),
         limit: optionalInteger(options, 'limit'),
+        scope: scopeFromOptions(options),
       });
+    }
+    case 'processes':
+    case 'generations': {
+      const item = await archive.read(options.session);
+      return pageOf(item, 'processes', {
+        after: optionalInteger(options, 'after'),
+        limit: optionalInteger(options, 'limit'),
+        scope: scopeFromOptions(options),
+      });
+    }
     case 'verify':
       return audit(archive, options.session, options);
     case 'compare':
-      return compare(archive, options.baseline, options.candidate);
+      return compare(archive, options.baseline, options.candidate, compareScopesFromOptions(options));
   }
 }
 

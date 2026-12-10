@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileWorkload, insertLoss, recordWorkload } from '../tests/fixtures/native-workload.js';
+import { recordProcessSession } from '../tests/fixtures/process-workload.js';
 
 const root = await mkdtemp(join(tmpdir(), 'lensline-acceptance-'));
 const store = join(root, 'archive');
@@ -67,6 +68,53 @@ try {
   assert.equal(JSON.parse(rejected.stderr).code, 'TRUNCATED');
   assert.deepEqual(cli('list').sessions, [goodA, goodB, gap]);
 
+  // Multi-process batch session: parent loads the release, forks children that
+  // inherit the mapping, one child replaces its image by exec and reuses call
+  // numbers, and the OS-level pid is reused across later generations.
+  const procA = 'd1'.repeat(16);
+  const procB = 'd2'.repeat(16);
+  const procGap = 'd3'.repeat(16);
+  const processFirst = await recordProcessSession(root, workload, procA);
+  const processSecond = await recordProcessSession(root, workload, procB);
+  const processGap = await recordProcessSession(root, workload, procGap, { dropParentMap: true });
+
+  const processReceipt = cli('ingest', ...intake(processFirst));
+  assert.deepEqual(processReceipt.counts, {
+    calls: 13, complete: 12, incomplete: 1, unresolved: 0, unresolvedComplete: 0,
+  });
+  assert.equal(processReceipt.coverage.state, 'qualified');
+  const processPages = cli('read', '--session', procA, '--view', 'processes', '--limit', '500');
+  assert.equal(processPages.items.length, 5);
+  const replacedGen = processPages.items.find(row => row.state === 'replaced');
+  assert.ok(replacedGen);
+  const execGenKey = `${replacedGen.pid}:2`;
+  const scopedCalls = cli('read', '--session', procA, '--view', 'calls',
+    '--process', execGenKey, '--limit', '500').items;
+  assert.equal(scopedCalls.length, 4);
+  assert.equal(scopedCalls.find(row => row.call === 1).resolution.artifact, workload.variants[1].digest);
+  assert.equal(
+    cli('show', '--session', procA, '--process', execGenKey).coverage.state, 'complete',
+  );
+  const oldGenCalls = cli('read', '--session', procA, '--view', 'calls',
+    '--process', `${replacedGen.pid}:1`, '--limit', '500').items;
+  assert.equal(oldGenCalls[0].status, 'image-replaced');
+  assert.equal(oldGenCalls[0].inclusiveNs, null);
+
+  cli('ingest', ...intake(processSecond));
+  const secondPages = cli('read', '--session', procB, '--view', 'processes', '--limit', '500');
+  const secondReplaced = secondPages.items.find(row => row.state === 'replaced');
+  const processComparison = cli('compare', '--baseline', procA, '--candidate', procB,
+    '--baseline-process', execGenKey,
+    '--candidate-process', `${secondReplaced.pid}:2`);
+  assert.deepEqual(processComparison.groups.map(group => group.status), ['comparable', 'comparable']);
+  assert.ok(processComparison.groups.every(group => group.meanInclusiveDelta));
+
+  const gapReceipt = cli('ingest', ...intake(processGap));
+  assert.equal(gapReceipt.counts.unresolved, 5);
+  assert.equal(gapReceipt.counts.unresolvedComplete, 4);
+  const gapNotices = new Map(gapReceipt.coverage.notices.map(row => [row.code, row.count]));
+  assert.equal(gapNotices.get('inherited-unproven'), 5);
+
   process.stdout.write(JSON.stringify({
     versions: workload.variants.map(variant => variant.digest),
     symbols: validComparison.groups.map(group => group.symbol),
@@ -77,6 +125,10 @@ try {
     suppressedComparisons: qualifiedComparison.groups.length,
     retryDigestMatched: retry.digest === first.digest,
     truncatedRejected: JSON.parse(rejected.stderr).code,
+    processGenerations: processPages.items.length,
+    processScopedComparable: processComparison.groups.length,
+    processReplacedCalls: oldGenCalls.length,
+    processGapUnproven: gapReceipt.counts.unresolved,
   }) + '\n');
 } finally {
   await rm(root, { recursive: true, force: true });

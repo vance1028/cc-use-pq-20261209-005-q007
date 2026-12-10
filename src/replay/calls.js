@@ -1,74 +1,19 @@
 import { requireEvidence } from '../errors.js';
+import { resolveWireKind } from '../capture/wire.js';
 import { MapTimeline, addressText } from './mappings.js';
+import { Lane } from './lane.js';
+import { ProcessReplay } from './process.js';
 
 const MAX_LANES = 2048;
 const MAX_DEPTH = 512;
 
-class Lane {
-  constructor(id) {
-    this.id = id;
-    this.stack = [];
-    this.openIds = new Set();
-    this.lostFrames = 0;
-    this.epoch = 0;
-  }
+const PROCESS_KINDS = new Set([
+  'fork', 'process-fork', 'spawn', 'birth',
+  'replace', 'process-replace', 'exec', 'exec-replace', 'image-replace', 'execve',
+  'process-exit', 'proc-exit', 'process-end', 'exit-process', 'process-exited', 'terminate',
+]);
 
-  begin(event, resolution) {
-    const parent = this.stack.at(-1);
-    const frame = {
-      call: event.call,
-      lane: event.lane,
-      epoch: this.epoch,
-      entrySeq: event.seq,
-      start: event.time,
-      parentSeq: parent?.entrySeq ?? null,
-      pc: addressText(event.pc),
-      resolution,
-      childrenNs: 0n,
-    };
-    this.stack.push(frame);
-    this.openIds.add(event.call);
-  }
-
-  close(event) {
-    const finished = this.stack.pop();
-    this.openIds.delete(finished.call);
-    const inclusive = event.time - finished.start;
-    const parent = this.stack.at(-1);
-    if (parent) parent.childrenNs += inclusive;
-    return callResult(finished, event.seq, event.time, inclusive, 'complete');
-  }
-
-  invalidate(event, reason) {
-    const incomplete = this.stack.map(frame =>
-      callResult(frame, event.seq, event.time, null, reason),
-    );
-    this.stack.length = 0;
-    this.openIds.clear();
-    this.epoch += 1;
-    return incomplete;
-  }
-}
-
-function callResult(frame, endSeq, end, inclusive, status) {
-  return {
-    call: frame.call,
-    lane: frame.lane,
-    epoch: frame.epoch,
-    entrySeq: frame.entrySeq,
-    parentSeq: frame.parentSeq,
-    endSeq,
-    pc: frame.pc,
-    resolution: frame.resolution,
-    startNs: frame.start.toString(),
-    endNs: end.toString(),
-    status,
-    inclusiveNs: inclusive?.toString() ?? null,
-    exclusiveNs: inclusive === null ? null : (inclusive - frame.childrenNs).toString(),
-  };
-}
-
-export class Replay {
+class LegacyReplay {
   #lanes = new Map();
   #diagnostics = [];
   #calls = [];
@@ -108,7 +53,7 @@ export class Replay {
     if (resolution.status !== 'resolved') {
       this.#diagnose(event, resolution.status, { pc: addressText(event.pc) });
     }
-    lane.begin(event, resolution);
+    lane.begin(event, resolution, addressText);
   }
 
   #exit(lane, event) {
@@ -186,3 +131,36 @@ export class Replay {
     };
   }
 }
+
+export class Replay {
+  #artifacts;
+  #inner = null;
+
+  constructor(artifacts) {
+    this.#artifacts = artifacts;
+  }
+
+  #route(event) {
+    if (this.#inner) return this.#inner;
+    const processAware = event.pid !== undefined
+      || PROCESS_KINDS.has(event.kind)
+      || (typeof event.kind === 'string' && event.kind.startsWith('process-'));
+    this.#inner = processAware
+      ? new ProcessReplay(this.#artifacts)
+      : new LegacyReplay(this.#artifacts);
+    return this.#inner;
+  }
+
+  accept(rawEvent) {
+    const wireKind = resolveWireKind(rawEvent);
+    const event = wireKind === rawEvent.kind ? rawEvent : { ...rawEvent, kind: wireKind };
+    this.#route(event).accept(event);
+  }
+
+  finish(evidence) {
+    if (!this.#inner) this.#inner = new LegacyReplay(this.#artifacts);
+    return this.#inner.finish(evidence);
+  }
+}
+
+export { LegacyReplay };

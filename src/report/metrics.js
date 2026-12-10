@@ -41,7 +41,7 @@ function accumulate(group, call) {
   if (group.maximum === null || inclusive > group.maximum) group.maximum = inclusive;
 }
 
-export function projectMetrics(replay) {
+export function buildMetrics({ calls, diagnostics }) {
   const groups = new Map();
   const counts = {
     calls: 0,
@@ -50,7 +50,7 @@ export function projectMetrics(replay) {
     unresolved: 0,
     unresolvedComplete: 0,
   };
-  for (const call of replay.calls) {
+  for (const call of calls) {
     const resolution = call.resolution;
     counts.calls += 1;
     counts[call.status === 'complete' ? 'complete' : 'incomplete'] += 1;
@@ -83,11 +83,10 @@ export function projectMetrics(replay) {
       maxInclusiveNs: maximum?.toString() ?? null,
     }));
   const notices = new Map();
-  for (const diagnostic of replay.diagnostics) {
+  for (const diagnostic of diagnostics) {
     notices.set(diagnostic.code, (notices.get(diagnostic.code) ?? 0) + 1);
   }
   return {
-    ...replay,
     counts,
     coverage: {
       state: notices.size === 0 ? 'complete' : 'qualified',
@@ -95,6 +94,13 @@ export function projectMetrics(replay) {
         .map(([code, count]) => ({ code, count })),
     },
     metrics,
+  };
+}
+
+export function projectMetrics(replay) {
+  return {
+    ...replay,
+    ...buildMetrics(replay),
   };
 }
 
@@ -166,8 +172,16 @@ export function compareReports(baseline, candidate) {
   return {
     workload: baseline.workload,
     clock: baseline.evidence.clock,
-    baseline: { session: baseline.evidence.session, coverage: baseline.coverage },
-    candidate: { session: candidate.evidence.session, coverage: candidate.coverage },
+    baseline: {
+      session: baseline.evidence.session,
+      coverage: baseline.coverage,
+      ...(baseline.scope ? { scope: baseline.scope } : {}),
+    },
+    candidate: {
+      session: candidate.evidence.session,
+      coverage: candidate.coverage,
+      ...(candidate.scope ? { scope: candidate.scope } : {}),
+    },
     groups,
   };
 }

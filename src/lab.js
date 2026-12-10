@@ -6,6 +6,7 @@ import { COMPONENT, loadCatalog } from './elf/catalog.js';
 import { requireEvidence } from './errors.js';
 import { Replay } from './replay/calls.js';
 import { compareReports, projectMetrics } from './report/metrics.js';
+import { selectScope } from './report/scope.js';
 
 export async function analyze({ capture, catalog, workload }) {
   requireEvidence(typeof workload === 'string' && COMPONENT.test(workload), 'WORKLOAD', 'Invalid workload identifier');
@@ -33,11 +34,13 @@ export async function ingest(archive, request) {
   return { ...await archive.store(report), counts, coverage };
 }
 
-export async function compare(archive, baseline, candidate) {
+export async function compare(archive, baseline, candidate, scopes = {}) {
   const [left, right] = await Promise.all([archive.read(baseline), archive.read(candidate)]);
+  const baselineReport = scopes.baseline ? selectScope(left.report, scopes.baseline) : left.report;
+  const candidateReport = scopes.candidate ? selectScope(right.report, scopes.candidate) : right.report;
   return {
     baselineDigest: left.digest,
     candidateDigest: right.digest,
-    ...compareReports(left.report, right.report),
+    ...compareReports(baselineReport, candidateReport),
   };
 }
